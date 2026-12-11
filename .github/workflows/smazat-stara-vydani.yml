@@ -1,4 +1,6 @@
-# Každý den smaže vydání (APK) starší než 3 dny — aktualizace nemá ležet na internetu déle, než je potřeba.
+# Každý den smaže starší vydání (APK) než 3 dny — aktualizace nemá ležet na internetu déle, než je potřeba.
+# POSLEDNÍ vydání se nemaže nikdy: displej si ho stahuje sám (automatická aktualizace od verze 1.0.7),
+# a když je déle vypnutý nebo bez internetu, musí ho po zapnutí ještě najít.
 name: Smazat stará vydání
 on:
   schedule:
@@ -10,16 +12,18 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Smazat vydání starší než 3 dny
+      - name: Smazat vydání starší než 3 dny (kromě posledního)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           MAX_DAYS: '3'
         run: |
           cutoff=$(date -u -d "$MAX_DAYS days ago" +%s)
-          gh release list -R "$REPO" --limit 100 --json tagName,publishedAt -q '.[] | "\(.tagName) \(.publishedAt)"' |
-          while read -r tag published; do
-            if [ "$(date -u -d "$published" +%s)" -lt "$cutoff" ]; then
+          gh release list -R "$REPO" --limit 100 --json tagName,publishedAt,isLatest -q '.[] | "\(.tagName) \(.publishedAt) \(.isLatest)"' |
+          while read -r tag published latest; do
+            if [ "$latest" = "true" ]; then
+              echo "Ponecháno (poslední vydání): $tag ($published)"
+            elif [ "$(date -u -d "$published" +%s)" -lt "$cutoff" ]; then
               gh release delete "$tag" -R "$REPO" --yes --cleanup-tag && echo "Smazáno: $tag ($published)"
             else
               echo "Ponecháno: $tag ($published)"
