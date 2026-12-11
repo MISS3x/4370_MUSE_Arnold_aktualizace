@@ -6,12 +6,15 @@
 # Každou hodinu se to spáruje; když se nová verze ozvala, založí se záznam (Issue) s označením
 # vlastníka → GitHub pošle e-mail. Když je APK stažené, ale nová verze se ani po WARN_HOURS od vydání
 # neozvala, založí se varování. Každý záznam jen jednou; historie = seznam záznamů (Issues).
+# Úloha běží jen dokud něco čeká: když se všechna vydání ozvala (nebo je vydání starší než
+# GIVEUP_HOURS), sama se vypne. Zapne ji znovu `npm run android:release -- --publish`.
 name: Oznámení o aktualizaci displeje
 on:
   schedule:
     - cron: '41 * * * *'
   workflow_dispatch:
 permissions:
+  actions: write
   contents: read
   issues: write
 jobs:
@@ -24,15 +27,19 @@ jobs:
           REPO: ${{ github.repository }}
           NOTIFY: MISS3x
           WARN_HOURS: '6'
+          GIVEUP_HOURS: '72'
           TZ: Europe/Prague
         run: |
           titles=$(gh issue list -R "$REPO" --state all --limit 500 --json title -q '.[].title')
           now=$(date +%s)
-          gh api "repos/$REPO/releases?per_page=20" -q '.[] | [.tag_name, .published_at,
+          pending=0
+          rels=$(gh api "repos/$REPO/releases?per_page=20" -q '.[] | [.tag_name, .published_at,
               ([.assets[] | select(.name | endswith(".apk")) | .download_count] | add // 0),
-              ([.assets[] | select(.name == "spusteno.txt") | .download_count] | add // -1)] | @tsv' |
+              ([.assets[] | select(.name == "spusteno.txt") | .download_count] | add // -1)] | @tsv')
           while IFS=$'\t' read -r tag published apk ok; do
+            [ -z "$tag" ] && continue
             if [ "$ok" = "-1" ]; then echo "$tag: vydání bez spusteno.txt (starší) — přeskočeno"; continue; fi
+            age=$(( now - $(date -d "$published" +%s) ))
             okt="✅ $tag: aktualizace stažena a zařízení se ozvalo z nové verze"
             warnt="⚠️ $tag: aktualizace stažena, ale zařízení se z nové verze zatím neozvalo"
             when=$(date '+%-d. %-m. %Y %H:%M')
@@ -46,12 +53,22 @@ jobs:
               for n in $(gh issue list -R "$REPO" --state open --limit 100 --json number,title -q ".[] | select(.title == \"$warnt\") | .number"); do
                 gh issue close "$n" -R "$REPO" --comment "Zařízení se z nové verze ozvalo — viz $url" >/dev/null
               done
-            elif [ "$apk" -ge 1 ] && [ $(( now - $(date -d "$published" +%s) )) -gt $(( WARN_HOURS * 3600 )) ]; then
+            else
+              # Čeká se na ozvání — dokud vydání není starší než GIVEUP_HOURS.
+              [ $age -le $(( GIVEUP_HOURS * 3600 )) ] && pending=$(( pending + 1 ))
+            fi
+            if [ "$ok" -lt 1 ] && [ "$apk" -ge 1 ] && [ $age -gt $(( WARN_HOURS * 3600 )) ]; then
               if grep -Fxq "$warnt" <<< "$titles"; then echo "$tag: varování už odešlo"; continue; fi
               body=$(printf 'APK verze %s je stažené (%s×), ale displej se **z nové verze zatím neozval** (víc než %s h od vydání).\n\nMožné příčiny: aktualizace čeká na potvrzení (Android), displej je vypnutý nebo bez internetu, instalace selhala. Stav je vidět v administraci displeje → Aktualizace aplikace.\n\n- Zjištěno: %s\n\n@%s' "$tag" "$apk" "$WARN_HOURS" "$when" "$NOTIFY")
               url=$(gh issue create -R "$REPO" --title "$warnt" --body "$body")
               echo "$tag: varování ($url)"
-            else
-              echo "$tag: APK staženo ${apk}×, ozvání ${ok}× — nic k oznámení"
+            elif [ "$ok" -lt 1 ]; then
+              echo "$tag: APK staženo ${apk}×, ozvání ${ok}× — čeká se"
             fi
-          done
+          done <<< "$rels"
+          if [ $pending -eq 0 ]; then
+            echo "Nic nečeká na ozvání — úloha se vypíná (zapne ji další vydání)."
+            gh workflow disable oznameni-aktualizace.yml -R "$REPO"
+          else
+            echo "Čeká na ozvání: $pending vydání — úloha zůstává zapnutá."
+          fi
