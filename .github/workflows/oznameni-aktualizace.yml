@@ -1,0 +1,57 @@
+# Oznámení o aktualizaci displeje (Arnoldova vila, GDPR & AI) — patří do repozitáře s vydáními:
+# MISS3x/4370_MUSE_Arnold_aktualizace/.github/workflows/oznameni-aktualizace.yml (kopie v projektu
+# aplikace: scripts/github/). Bez klíčů a bez dat z displeje — jen počty stažení na GitHubu:
+#   - APK ve vydání stáhne displej při aktualizaci,
+#   - spusteno.txt stáhne nová verze jednou po prvním spuštění („ozve se“).
+# Každou hodinu se to spáruje; když se nová verze ozvala, založí se záznam (Issue) s označením
+# vlastníka → GitHub pošle e-mail. Když je APK stažené, ale nová verze se ani po WARN_HOURS od vydání
+# neozvala, založí se varování. Každý záznam jen jednou; historie = seznam záznamů (Issues).
+name: Oznámení o aktualizaci displeje
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Spárovat stažení APK s ozváním nové verze
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NOTIFY: MISS3x
+          WARN_HOURS: '6'
+          TZ: Europe/Prague
+        run: |
+          titles=$(gh issue list -R "$REPO" --state all --limit 500 --json title -q '.[].title')
+          now=$(date +%s)
+          gh api "repos/$REPO/releases?per_page=20" -q '.[] | [.tag_name, .published_at,
+              ([.assets[] | select(.name | endswith(".apk")) | .download_count] | add // 0),
+              ([.assets[] | select(.name == "spusteno.txt") | .download_count] | add // -1)] | @tsv' |
+          while IFS=$'\t' read -r tag published apk ok; do
+            if [ "$ok" = "-1" ]; then echo "$tag: vydání bez spusteno.txt (starší) — přeskočeno"; continue; fi
+            okt="✅ $tag: aktualizace stažena a zařízení se ozvalo z nové verze"
+            warnt="⚠️ $tag: aktualizace stažena, ale zařízení se z nové verze zatím neozvalo"
+            when=$(date '+%-d. %-m. %Y %H:%M')
+            if [ "$ok" -ge 1 ]; then
+              if grep -Fxq "$okt" <<< "$titles"; then echo "$tag: už oznámeno"; continue; fi
+              body=$(printf 'Displej v Arnoldově vile stáhl aktualizaci a **ozval se z nové verze %s** — aktualizace se povedla.\n\n- APK staženo: %s×\n- Nová verze se ozvala: %s×\n- Zjištěno: %s\n\n@%s' "$tag" "$apk" "$ok" "$when" "$NOTIFY")
+              url=$(gh issue create -R "$REPO" --title "$okt" --body "$body")
+              gh issue close "$url" -R "$REPO" >/dev/null
+              echo "$tag: oznámeno ($url)"
+              # Případné dřívější varování k této verzi uzavřít.
+              for n in $(gh issue list -R "$REPO" --state open --limit 100 --json number,title -q ".[] | select(.title == \"$warnt\") | .number"); do
+                gh issue close "$n" -R "$REPO" --comment "Zařízení se z nové verze ozvalo — viz $url" >/dev/null
+              done
+            elif [ "$apk" -ge 1 ] && [ $(( now - $(date -d "$published" +%s) )) -gt $(( WARN_HOURS * 3600 )) ]; then
+              if grep -Fxq "$warnt" <<< "$titles"; then echo "$tag: varování už odešlo"; continue; fi
+              body=$(printf 'APK verze %s je stažené (%s×), ale displej se **z nové verze zatím neozval** (víc než %s h od vydání).\n\nMožné příčiny: aktualizace čeká na potvrzení (Android), displej je vypnutý nebo bez internetu, instalace selhala. Stav je vidět v administraci displeje → Aktualizace aplikace.\n\n- Zjištěno: %s\n\n@%s' "$tag" "$apk" "$WARN_HOURS" "$when" "$NOTIFY")
+              url=$(gh issue create -R "$REPO" --title "$warnt" --body "$body")
+              echo "$tag: varování ($url)"
+            else
+              echo "$tag: APK staženo ${apk}×, ozvání ${ok}× — nic k oznámení"
+            fi
+          done
